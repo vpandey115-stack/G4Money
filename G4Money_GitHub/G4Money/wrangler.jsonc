@@ -1,0 +1,9 @@
+{
+ "name":"g4-money",
+ "main":"./build/worker.ts",
+ "compatibility_date":"2026-05-15",
+ "compatibility_flags":["nodejs_compat"],
+ "assets":{"directory":"./dist/client","binding":"ASSETS"},
+ "d1_databases":[{"binding":"DB","database_name":"g4-money","database_id":"00000000-0000-4000-8000-000000000000","migrations_dir":"./drizzle"}],
+ "vars":{"SUPABASE_URL":"https://configure-your-project.supabase.co","G4_OWNER_ACCOUNT_ID":"configure-after-first-login"}
+}

@@ -1,0 +1,5 @@
+import {env} from 'cloudflare:workers';
+import {requireOrigin,cookieSession,sha256,decryptToken,sessionCookie} from '../../../../lib/email-security';
+import {authConfig,authProvider} from '../../../../lib/email-provider';
+export const dynamic='force-dynamic';
+export async function POST(req:Request){try{requireOrigin(req);const session=cookieSession(req.headers.get('Cookie'));if(session&&env.DB){const hash=await sha256(session),row=await env.DB.prepare('SELECT token_cipher FROM app_sessions WHERE id_hash=?').bind(hash).first<{token_cipher:string}>();await env.DB.prepare('DELETE FROM app_sessions WHERE id_hash=?').bind(hash).run();if(row){try{await authProvider(authConfig(env)).signOut(await decryptToken(row.token_cipher,env.SESSION_ENCRYPTION_KEY||''));}catch{/* G4 session is revoked regardless of provider availability. */}}}return Response.json({ok:true},{headers:{'Set-Cookie':sessionCookie('',0),'Cache-Control':'no-store'}});}catch{return Response.json({error:'Sign out from this website.'},{status:403});}}

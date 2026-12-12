@@ -1,0 +1,11 @@
+{
+ "id":"/","name":"G4Money","short_name":"G4Money",
+ "description":"Bank-funded remittance and optional recipient-approved investment prototype.",
+ "start_url":"/","scope":"/","display":"standalone",
+ "background_color":"#101b28","theme_color":"#101b28",
+ "icons":[
+  {"src":"/g4-app/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},
+  {"src":"/g4-app/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},
+  {"src":"/g4-app/icon-maskable.png","sizes":"512x512","type":"image/png","purpose":"maskable"}
+ ]
+}

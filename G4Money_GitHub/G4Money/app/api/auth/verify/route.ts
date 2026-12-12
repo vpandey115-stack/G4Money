@@ -1,0 +1,11 @@
+import {env} from 'cloudflare:workers';
+import {requireRegistrationRegion} from '../../../../lib/registration-region';
+import {ensureG4Account} from '../../../../lib/g4-accounts';
+import {input,limit,failure} from '../common';
+import {emailAddress,codeInput,profileInput,newSessionId,sha256,encryptToken,cookieSession,sessionCookie,SESSION_COOKIE} from '../../../../lib/email-security';
+import {authConfig,authProvider} from '../../../../lib/email-provider';
+export const dynamic='force-dynamic';
+export async function POST(req:Request){try{const body=await input(req),email=emailAddress(body.email),code=codeInput(body.code),profile=body.mode==='signup'?profileInput(body.profile):null;if(profile)requireRegistrationRegion(req,profile.country);const provider=authProvider(authConfig(env));await limit(req,email,'verify');const session=await provider.verifyCode(email,code),user=await provider.getUser(session.accessToken);if(user.email!==email)throw Error('This code does not match the requested email.');let row=await env.DB!.prepare('SELECT id FROM profiles WHERE id=?').bind(user.id).first();if(!row){if(!profile)throw Error('Create your profile to finish signing up.');requireRegistrationRegion(req,profile.country);await env.DB!.prepare('INSERT OR IGNORE INTO profiles(id,email,name,country,role,created) VALUES(?,?,?,?,?,?)').bind(user.id,email,profile.name,profile.country,profile.role,new Date().toISOString()).run();row=await env.DB!.prepare('SELECT id FROM profiles WHERE id=?').bind(user.id).first();if(!row)throw Error('Profile could not be saved.');}
+ await ensureG4Account(user.id);
+ const cipher=await encryptToken(session.accessToken,env.SESSION_ENCRYPTION_KEY||''),id=newSessionId(),old=cookieSession(req.headers.get('Cookie'));await env.DB!.prepare('INSERT INTO app_sessions(id_hash,user_id,token_cipher,expires_at) VALUES(?,?,?,?)').bind(await sha256(id),user.id,cipher,Date.now()+session.expiresIn*1000).run();if(old)await env.DB!.prepare('DELETE FROM app_sessions WHERE id_hash=?').bind(await sha256(old)).run();await env.DB!.prepare('DELETE FROM app_sessions WHERE expires_at<?').bind(Date.now()).run();return Response.json({ok:true},{headers:{'Set-Cookie':sessionCookie(id,session.expiresIn),'Cache-Control':'no-store'}});
+ }catch(e){return failure(e);}}

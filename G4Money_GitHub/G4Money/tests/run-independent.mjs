@@ -1,0 +1,210 @@
+import {createRequire} from 'node:module';
+import {readFile,readdir} from 'node:fs/promises';
+import assert from 'node:assert/strict';
+const require=createRequire(import.meta.resolve('wrangler'));
+const {Miniflare,createFetchMock}=require('miniflare');
+const fetchMock=createFetchMock();fetchMock.disableNetConnect();
+const pool=fetchMock.get('https://g4-fixture.supabase.co');
+const users={a:{id:'user-a',email:'a@example.test',email_confirmed_at:'2026-10-09'},b:{id:'user-b',email:'b@example.test',email_confirmed_at:'2026-10-09'},c:{id:'user-c',email:'c@example.test',email_confirmed_at:'2026-10-09'},d:{id:'user-d',email:'d@example.test',email_confirmed_at:'2026-10-09'},e:{id:'user-e',email:'e@example.test',email_confirmed_at:'2026-10-09'}};
+pool.intercept({path:'/auth/v1/otp',method:'POST'}).reply(200,{}, {headers:{'Content-Type':'application/json'}}).persist();
+for(const [key,user] of Object.entries(users)){
+ const code={a:'111111',b:'222222',c:'333333',d:'444444',e:'555555'}[key];
+ pool.intercept({path:'/auth/v1/verify',method:'POST'}).reply(200,{access_token:'token-'+key,expires_in:3600,refresh_token:'must-stay-private'}, {headers:{'Content-Type':'application/json'}});
+ pool.intercept({path:'/auth/v1/user',method:'GET',headers:{authorization:'Bearer token-'+key}}).reply(200,user,{headers:{'Content-Type':'application/json'}}).persist();
+}
+pool.intercept({path:'/auth/v1/verify',method:'POST'}).reply(400,{error:'invalid-code'},{headers:{'Content-Type':'application/json'}}).persist();
+pool.intercept({path:'/auth/v1/logout?scope=local',method:'POST'}).reply(200,{}, {headers:{'Content-Type':'application/json'}}).persist();
+const moduleRoot=new URL('../dist/server/',import.meta.url);
+const modulePaths=(await readdir(moduleRoot,{recursive:true})).filter(p=>p.endsWith('.js')).sort((a,b)=>a==='index.js'?-1:b==='index.js'?1:a.localeCompare(b));
+const mf=new Miniflare({modules:modulePaths.map(p=>({type:'ESModule',path:new URL(p,moduleRoot).pathname})),modulesRoot:new URL('../dist/server/',import.meta.url).pathname,scriptPath:new URL('../dist/server/index.js',import.meta.url).pathname,modulesRules:[{type:'ESModule',include:['**/*.js'],fallthrough:true}],compatibilityDate:'2026-05-15',compatibilityFlags:['nodejs_compat'],d1Databases:{DB:'g4-test'},bindings:{SUPABASE_URL:'https://g4-fixture.supabase.co',SUPABASE_PUBLISHABLE_KEY:'fixture-key',SESSION_ENCRYPTION_KEY:Buffer.alloc(32,7).toString('base64'),G4_OWNER_ACCOUNT_ID:'user-a'},fetchMock});
+let checks=0;function check(condition,message){assert.ok(condition,message);checks++;}
+async function request(path,{cookie='',method='GET',body,headers={},cf={country:'IN'}}={}){return mf.dispatchFetch('https://g4.test'+path,{cf,redirect:'manual',method,headers:{Origin:'https://g4.test',...(cookie?{Cookie:cookie}:{}),...(body?{'Content-Type':'application/json'}:{}),...headers},body:body?JSON.stringify(body):undefined});}
+try{
+ const db=await mf.getD1Database('DB');for(const file of (await readdir(new URL('../drizzle/',import.meta.url))).filter(f=>f.endsWith('.sql')).sort()){if(file==='0003_g4_money_accounts.sql'){
+   await db.prepare("INSERT INTO profiles(id,email,name,country,role,created) VALUES('legacy-s','legacy-s@example.test','Existing sender','United States','sender','2020-01-01'),('legacy-r','legacy-r@example.test','Existing recipient','India','recipient','2020-01-02')").run();
+   const legacy={recipients:[{id:'old-r',name:'Existing recipient',country:'India',method:'Bank account',eligible:false}],transfers:[{id:'OLD',recipient:'old-r',total:20000,cash:19450,status:'Delivered (simulation)'}],demoAccount:{openingCents:1000000,topUps:[{id:'old-deposit',cents:5000,created:'2020-01-01'}]},positions:[],redemptions:[],referrals:[],cash:{sender:0,recipient:0},requests:[]};
+   await db.prepare('INSERT INTO workspaces(owner,data,revision) VALUES(?,?,7)').bind('legacy-s',JSON.stringify(legacy)).run();
+   await db.prepare("INSERT INTO recipient_accounts(id,email,owner,recipient,status,created) VALUES('legacy-link','legacy-r@example.test','legacy-s','old-r','active','2020-01-02')").run();
+  }
+  const sql=await readFile(new URL('../drizzle/'+file,import.meta.url),'utf8');for(const statement of sql.split(';').map(s=>s.replaceAll('--> statement-breakpoint','').trim()).filter(Boolean))await db.prepare(statement).run();}
+ const legacyAccounts=(await db.prepare('SELECT account_number,profile_id,balance_cents FROM g4_accounts ORDER BY account_number').all()).results;
+ check(legacyAccounts[0].account_number===67770001&&legacyAccounts[0].balance_cents===985000,'existing sender gets first number and exact saved available funds');
+ check(legacyAccounts[1].account_number===67770002&&legacyAccounts[1].balance_cents===19450,'existing recipient gets next number and delivered cash');
+ check((await db.prepare("SELECT revision FROM workspaces WHERE owner='legacy-s'").first()).revision===7,'migration preserves existing workspace revision');
+ check((await request('/api/workspace',{headers:{'oai-authenticated-user-id':'user-a','oai-authenticated-user-email':'a@example.test'}})).status===401,'forged platform headers cannot authenticate');
+ let response=await request('/api/auth/session');check((await response.json()).user===null,'anonymous session has no identity');
+ async function signup(key,role='sender'){
+  const country=key==='b'?'Canada':'India',cf={country:key==='b'?'CA':'IN'};const user=users[key],code={a:'111111',b:'222222',c:'333333',d:'444444',e:'555555'}[key];
+  response=await request('/api/auth/request',{method:'POST',cf,body:{email:user.email,mode:'signup',profile:{country}}});check(response.status===200,'code request '+key);
+  response=await request('/api/auth/verify',{method:'POST',cf,body:{email:user.email,code,mode:'signup',profile:{name:'Person '+key,country,...(key==='e'?{}:{role})}}});const data=await response.json();check(response.status===200,'verify '+key+': '+JSON.stringify(data));check(!JSON.stringify(data).includes('token-'),'tokens absent in response');const cookie=response.headers.get('Set-Cookie');check(cookie.includes('HttpOnly')&&cookie.includes('Secure'),'secure session cookie');return cookie.split(';')[0];
+ }
+ response=await request('/api/auth/region',{cf:{country:'US'}});let region=await response.json();check(region.allowed&&region.country==='United States'&&region.currency==='USD','Worker preserves trusted US geolocation metadata');
+ response=await request('/api/auth/region',{cf:{country:'IN'},headers:{'CF-IPCountry':'US'}});region=await response.json();check(region.country==='India','client country header cannot override metadata');
+ response=await request('/api/auth/region',{cf:{country:'CN'}});check(!(await response.json()).allowed,'unsupported country registration blocked');
+ response=await request('/api/auth/region',{cf:{country:'XX'}});check(!(await response.json()).allowed,'unknown location fails closed');
+ response=await request('/api/auth/request',{method:'POST',cf:{country:'IN'},body:{email:users.a.email,mode:'signup',profile:{country:'United States'}}});check(response.status===400,'signup code request cannot choose another country');
+ response=await request('/api/auth/request',{method:'POST',cf:{country:'CN'},body:{email:users.a.email,mode:'signup',profile:{country:'India'}}});check(response.status===400,'unsupported location cannot request signup');
+ response=await request('/api/auth/verify',{method:'POST',body:{email:users.a.email,code:'111111',mode:'signup',profile:{name:'Forged country',country:'Canada'}}});check(response.status===400,'direct verify bypass rejects wrong country before OTP is consumed');
+ check((await db.prepare('SELECT COUNT(*) AS n FROM profiles WHERE id=?').bind(users.a.id).first()).n===0,'rejected location never creates profile');
+ const a=await signup('a'),b=await signup('b'),c=await signup('c','recipient');
+ response=await request('/api/auth/request',{method:'POST',cf:{country:'CN'},body:{email:'legacy-s@example.test',mode:'login'}});check(response.status===200,'existing members can request login while travelling');
+ response=await request('/api/auth/session',{cookie:a,cf:{country:'US'}});check((await response.json()).user.country==='India','travel does not rewrite registered country');
+ response=await request('/api/profile',{cookie:a,method:'POST',body:{name:'Forged country',country:'Canada'}});check(response.status===400,'profile API prevents country-lock bypass');
+ response=await request('/api/workspace',{cookie:a});const workspaceA=await response.json();check(workspaceA.state.transfers.length===0,'first A workspace');
+ response=await request('/api/workspace',{cookie:b});check((await response.json()).state.transfers.length===0,'first B workspace');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'independent-a-transfer',action:{type:'transfer',key:'independent-a-key',recipient:'r2',amount:500,currency:'USD',percent:10,category:'US stocks',asset:'AAPL',purpose:'Family support'}}});check(response.status===200,'A can create simulated transfer');const transfer=(await response.json()).state.transfers[0];
+ response=await request('/api/workspace',{cookie:b});check((await response.json()).state.transfers.length===0,'B cannot see A transfers');
+ response=await request('/api/accounts',{cookie:a,method:'POST',body:{type:'link',email:users.a.email,recipient:'r1'}});check(response.status===400,'member cannot email-link their own profile as a different recipient');
+ response=await request('/api/accounts',{cookie:a,method:'POST',body:{type:'link',email:users.c.email,recipient:'r2'}});check(response.status===200,'sender links verified recipient email');
+ response=await request('/api/workspace',{cookie:c});check(response.status===200&&(await response.json()).state.transfers.length===0,'existing recipient can use own outgoing workspace without seeing sender ledger');
+ response=await request('/api/recipient',{cookie:c});check((await response.json()).transfers.length===1,'recipient sees only linked records');
+ response=await request('/api/accounts',{cookie:a});const links=(await response.json()).accounts;check(links.length===1&&links[0].registered===true,'sender sees registration status for own link');
+ response=await request('/api/accounts',{cookie:b});check((await response.json()).accounts.length===0,'other sender cannot see recipient emails');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'settle-linked',action:{type:'settle',id:transfer.id}}});check(response.status===200,'linked transfer settles');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'sender-consent-denied',action:{type:'consent',id:transfer.id,decision:'approve',eligible:true}}});check(response.status===403,'sender cannot approve for linked recipient');
+ response=await request('/api/recipient',{cookie:c});const incoming=await response.json();check(incoming.currency==='INR'&&incoming.cashCents===44662&&incoming.pendingCents===5000,'local currency and separate pending allocation');
+ const decision={requestKey:'recipient-approval-once',action:{type:'consent',id:transfer.id,decision:'approve',eligible:true}};
+ response=await request('/api/recipient',{cookie:c,method:'POST',body:decision});let approved=await response.json();check(response.status===200&&approved.investedCents===5000&&approved.pendingCents===0,'recipient approves own allocation');
+ response=await request('/api/recipient',{cookie:c,method:'POST',body:decision});check((await response.json()).investedCents===5000,'retry never duplicates investment');
+ response=await request('/api/accounts',{cookie:b,method:'POST',body:{type:'revoke',id:links[0].id}});check(response.status===404,'other sender cannot revoke link');
+ response=await request('/api/accounts',{cookie:a,method:'POST',body:{type:'revoke',id:links[0].id}});check(response.status===200,'owner revokes recipient access');
+ response=await request('/api/recipient',{cookie:c});check(response.status===200&&(await response.json()).transfers.length===0,'revocation removes this source from incoming records while member account remains usable');
+ response=await request('/api/recipient',{cookie:c,method:'POST',body:decision});check(response.status===403,'revocation blocks consent writes');
+ response=await request('/api/accounts',{cookie:a,method:'POST',body:{type:'link',email:users.c.email,recipient:'r2'}});check(response.status===200,'owner restores same link');
+ response=await request('/api/recipient',{cookie:c});check((await response.json()).investedCents===5000,'restoring access preserves past decisions');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:{requestKey:'invalid-recipient-email',action:{type:'recipient',name:'Invalid email',country:'India',method:'Bank account',email:'bad'}}});check(response.status===400,'invalid email is a clear validation error');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:{requestKey:'invalid-bank-number',action:{type:'recipient',name:'Invalid bank',country:'India',method:'Bank account',accountLast4:'123456789'}}});check(response.status===400,'full account numbers are rejected');
+ const bankSave={requestKey:'save-bank-and-email',action:{type:'recipient',name:'Demo Receiver',country:'India',method:'Bank account',bankName:'G4 Demo Bank',accountLast4:'1234',email:' D@example.test '}};
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:bankSave});const savedBank=await response.json();check(response.status===200,'recipient and email save in one transaction: '+JSON.stringify(savedBank));const bankRecipient=savedBank.state.recipients.find(r=>r.id===savedBank.recipient);check(bankRecipient.bank.name==='G4 Demo Bank'&&bankRecipient.bank.last4==='1234','bank labels stored without full account number');
+ response=await request('/api/accounts',{cookie:a});let bankLink=(await response.json()).accounts.find(r=>r.recipient===bankRecipient.id);check(bankLink.email==='d@example.test'&&bankLink.registered===false,'recipient may sign up after email linking');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:bankSave});check((await response.json()).state.recipients.length===3,'retry never adds a duplicate recipient');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:{...bankSave,action:{...bankSave.action,email:'other@example.test'}}});check(response.status===400,'request key cannot be reused for another email');
+ response=await request('/api/recipients',{cookie:b,method:'POST',body:{...bankSave,requestKey:'other-owner-bank'}});check(response.status===200,'another member can link the same receiver email for their own outgoing destination');
+ response=await request('/api/workspace',{cookie:b});check((await response.json()).state.recipients.length===3,'second member has their own saved destination for shared receiver');
+ const d=await signup('d','recipient');
+ response=await request('/api/accounts',{cookie:a});check((await response.json()).accounts.find(r=>r.recipient===bankRecipient.id).registered===true,'registration status updates after signup');
+ response=await request('/api/recipient',{cookie:d});check((await response.json()).cashCents===0,'new recipient begins with no delivered transfers');
+ response=await request('/api/recipients',{cookie:d,method:'POST',body:bankSave});check(response.status===400,'member cannot create a destination linked to their own email');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:bankSave,headers:{Origin:'https://evil.test'}});check(response.status===403,'cross-site recipient saves denied');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:{requestKey:'bank-update',action:{type:'recipientDetails',recipient:bankRecipient.id,bankName:'Updated Demo Bank',accountLast4:'5678',email:'d@example.test'}}});check(response.status===200&&(await response.json()).state.recipients.find(r=>r.id===bankRecipient.id).bank.last4==='5678','saved recipient bank details update without replacing identity');
+ const sendToBank={requestKey:'send-to-email-bank',action:{type:'transfer',key:'email-transfer-1',recipient:bankRecipient.id,amount:100,currency:'USD',percent:0,purpose:'Family support'}};
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:sendToBank});let bankLedger=(await response.json()).state;check(response.status===200,'sender creates email-linked transfer');const bankTransfer=bankLedger.transfers[0];
+ const available=s=>s.demoAccount.openingCents+s.demoAccount.topUps.reduce((n,t)=>n+t.cents,0)-s.transfers.reduce((n,t)=>n+t.total-(t.refunded||0),0);
+ const availableBeforeDelivery=available(bankLedger);
+ response=await request('/api/recipient',{cookie:d});check((await response.json()).cashCents===0,'pending transfer never credits recipient cash');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'email-bank-delivery',action:{type:'settle',id:bankTransfer.id}}});bankLedger=(await response.json()).state;check(available(bankLedger)===availableBeforeDelivery,'delivery never debits sender twice');
+ response=await request('/api/recipient',{cookie:d});let received=await response.json();check(received.cashCents===9925&&received.currency==='INR'&&received.rate===83&&received.transfers.length===1,'only linked recipient receives delivered local-currency cash');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'email-bank-failure-create',action:{...sendToBank.action,key:'email-transfer-fail'}}});let failed=(await response.json()).state.transfers[0];
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'email-bank-failure',action:{type:'fail',id:failed.id}}});bankLedger=(await response.json()).state;check(available(bankLedger)===availableBeforeDelivery,'failed transfer fully returns sender demo funds');
+ response=await request('/api/recipient',{cookie:d});check((await response.json()).cashCents===9925,'failed transfer does not credit receiving balance');
+ response=await request('/api/accounts',{cookie:a,method:'POST',body:{type:'revoke',id:bankLink.id}});check(response.status===200,'revoke combined-form link');
+ response=await request('/api/recipients',{cookie:a,method:'POST',body:{...bankSave,requestKey:'  save-bank-and-email  '}});check((await response.json()).linkStatus==='revoked','replay with padded key does not restore revoked access');
+ response=await request('/api/recipient',{cookie:d});check(response.status===200&&(await response.json()).transfers.length===0,'replayed save never restores revoked incoming-source access');
+ await db.prepare("CREATE TRIGGER force_link_conflict AFTER UPDATE ON workspaces WHEN NEW.owner='user-b' BEGIN INSERT INTO recipient_accounts(id,email,owner,recipient,status,created) VALUES('race-link','race@example.test','user-b','race-recipient','active','2026-10-09'); END").run();
+ const preRace=await db.prepare('SELECT data,revision FROM workspaces WHERE owner=?').bind('user-b').first();
+ response=await request('/api/recipients',{cookie:b,method:'POST',body:{requestKey:'bank-link-race',action:{...bankSave.action,name:'Race test',email:'race@example.test'}}});check(response.status===409,'uniqueness failure inside transaction is rejected');
+ const postRace=await db.prepare('SELECT data,revision FROM workspaces WHERE owner=?').bind('user-b').first();check(postRace.data===preRace.data&&postRace.revision===preRace.revision,'failed link batch rolls back destination and revision');
+ check((await db.prepare('SELECT COUNT(*) AS count FROM recipient_accounts WHERE email=?').bind('race@example.test').first()).count===0,'failed transaction also rolls back trigger-created link');await db.prepare('DROP TRIGGER force_link_conflict').run();
+ const concurrent=await Promise.all([request('/api/recipients',{cookie:b,method:'POST',body:{requestKey:'concurrent-bank-1',action:{...bankSave.action,name:'Concurrent one',email:'concurrent@example.test'}}}),request('/api/recipients',{cookie:b,method:'POST',body:{requestKey:'concurrent-bank-2',action:{...bankSave.action,name:'Concurrent two',email:'concurrent@example.test'}}})]);check(concurrent.map(r=>r.status).sort().join(',')==='200,409','concurrent saves for one email commit exactly once');
+ response=await request('/api/workspace',{cookie:b});check((await response.json()).state.recipients.length===4,'concurrent email conflict leaves no orphan recipient');
+ response=await request('/api/profile',{cookie:b,method:'POST',body:{name:'Updated B',country:'Canada',id:'user-a',role:'admin'}});check(response.status===200,'profile updates only self');
+ response=await request('/api/auth/session',{cookie:b});const pb=(await response.json()).user;check(pb.name==='Updated B'&&pb.role==='member','client cannot promote self to admin');
+ response=await request('/api/auth/session',{cookie:a});check((await response.json()).user.name==='Person a','other profile unchanged');
+ // Member identity survives wallet retirement; direct callers cannot bypass it.
+ const account=async cookie=>{const result=await request('/api/g4-account',{cookie});check(result.status===200,'signed-in member loads their own ID');return result.json();};
+ let ga=await account(a),gb=await account(b),gc=await account(c),gd=await account(d);
+ check(new Set([ga.accountNumber,gb.accountNumber,gc.accountNumber,gd.accountNumber]).size===4,'member numbers stay unique');
+ for(const member of [ga,gb,gc,gd])check(member.balanceCents===null&&member.walletEnabled===false&&member.historyOnly===true,'API exposes identity and archive, no spendable balance');
+ await db.prepare("UPDATE g4_accounts SET balance_cents=123456 WHERE profile_id='user-a'").run();
+ check((await account(a)).balanceCents===null,'legacy positive demo balance is not exposed as spendable');
+ const frozen=JSON.stringify((await db.prepare('SELECT account_number,profile_id,balance_cents,version FROM g4_accounts ORDER BY account_number').all()).results);
+ const oldEntries=(await db.prepare('SELECT COUNT(*) n FROM g4_entries').first()).n;
+ await db.prepare("CREATE TRIGGER prohibit_balance_change BEFORE UPDATE OF balance_cents ON g4_accounts BEGIN SELECT RAISE(ABORT,'wallet is retired'); END").run();
+ for(const cookie of [a,c])for(const type of ['topUp','transfer','buy','sell'])for(let replay=0;replay<2;replay++){
+  response=await request('/api/g4-account',{cookie,method:'POST',body:{requestKey:'old-'+type,action:{type,amount:100,accountNumber:gc.accountNumber,symbol:'AAPL',shares:1}}});
+  const denied=await response.json();check(response.status===403&&denied.code==='WALLET_DISABLED','wallet write and replay rejected: '+type);
+ }
+ for(const type of ['demoTopUp','redeem','cashInvest','buy','sell']){
+  response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'retired-'+type,action:{type,amount:100,coins:1,role:'sender',asset:'AAPL',eligible:true}}});check(response.status===400,'alternate workspace action blocked: '+type);
+ }
+ check((await request('/api/g4-account')).status===401,'anonymous member details denied');
+ check((await request('/api/g4-account',{method:'POST',cookie:a,headers:{Origin:'https://evil.test'},body:{action:{type:'topUp'}}})).status===403,'cross-origin wallet action denied');
+ for(let repeat=0;repeat<2;repeat++){await account(a);await account(c);await request('/api/workspace',{cookie:a});await request('/api/recipient',{cookie:c});}
+ check(JSON.stringify((await db.prepare('SELECT account_number,profile_id,balance_cents,version FROM g4_accounts ORDER BY account_number').all()).results)===frozen,'refreshes never reconcile or credit any balance');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'no-wallet-remit',action:{type:'transfer',key:'no-wallet-remit',recipient:'r2',amount:20000,currency:'USD',percent:10,category:'US stocks',asset:'AAPL'}}});let onlyRecord=(await response.json()).state.transfers[0];check(response.status===200,'remittance rehearsal does not depend on G4 funds');
+ response=await request('/api/workspace',{cookie:a,method:'POST',body:{requestKey:'no-wallet-deliver',action:{type:'settle',id:onlyRecord.id}}});check(response.status===200,'delivery records without wallet credits');
+ response=await request('/api/recipient',{cookie:c,method:'POST',body:{requestKey:'no-wallet-decline',action:{type:'consent',id:onlyRecord.id,decision:'decline'}}});check(response.status===200&&(await response.json()).historyOnly,'decline updates only remittance history');
+ check(JSON.stringify((await db.prepare('SELECT account_number,profile_id,balance_cents,version FROM g4_accounts ORDER BY account_number').all()).results)===frozen,'delivery and recipient decision leave every account balance and version frozen');
+ check((await db.prepare('SELECT COUNT(*) n FROM g4_entries').first()).n===oldEntries,'retired routes create no wallet or standalone trade entries');
+ const e=await signup('e'),newMember=await account(e);check(newMember.balanceCents===null&&newMember.walletEnabled===false,'new member has no wallet');
+ check((await db.prepare('SELECT balance_cents FROM g4_accounts WHERE profile_id=?').bind('user-e').first()).balance_cents===0,'new member number has no initial demo funding');
+ const release=await (await request('/api/release')).json();check(release.release===29&&!release.walletEnabled&&!release.standaloneTradingEnabled&&!release.liveBrokerageEnabled,'public release endpoint identifies deployed policy without secrets');
+ check((await request('/api/brokerage-pilot')).status===401,'broker pilot rejects anonymous access');
+ check((await request('/api/brokerage-pilot',{cookie:b})).status===403,'broker pilot rejects nonfounder');
+ response=await request('/api/brokerage-pilot',{cookie:a});const brokerage=await response.json();check(response.status===200&&!brokerage.configured&&!brokerage.liveOrdersEnabled,'founder sees truthful unconfigured sandbox status');
+ response=await request('/api/brokerage-pilot',{cookie:a,method:'POST',body:{action:'checkConnection'}});check(response.status===503,'missing broker settings cannot claim connection');
+ response=await request('/api/brokerage-pilot',{cookie:a,method:'POST',body:{action:'buy',account:'forged'}});check(response.status===400,'broker pilot exposes no order API');
+ response=await request('/api/brokerage-pilot',{cookie:a,method:'POST',headers:{Origin:'https://evil.test'},body:{action:'checkConnection'}});check(response.status===403,'broker check enforces origin');
+ response=await request('/workspace',{cookie:e});const memberHtml=await response.text();check(response.status===200&&memberHtml.includes('Workspace navigation')&&!memberHtml.includes('Buy &amp; sell stocks')&&!memberHtml.includes('Add demo funds'),'customer workspace hides retired actions');
+ response=await request('/workspace');check(response.status===307,'anonymous workspace requires login');
+ const hashBefore=(await db.prepare('SELECT id_hash,token_cipher FROM app_sessions WHERE user_id=?').bind('user-a').first());check(!hashBefore.token_cipher.includes('token-a'),'provider access tokens remain encrypted');
+ response=await request('/api/auth/logout',{cookie:a,method:'POST',headers:{Origin:'https://evil.test'}});check(response.status===403,'cross-site logout denied');
+ // Community is isolated from financial permissions and financial state.
+ const moneyBefore=JSON.stringify((await db.prepare('SELECT account_number,balance_cents,version FROM g4_accounts ORDER BY account_number').all()).results);
+ const entriesBefore=(await db.prepare('SELECT COUNT(*) AS n FROM g4_entries').first()).n;
+ const community=async(cookie,body)=>request('/api/community',{cookie,method:'POST',body});
+ response=await request('/api/community');check(response.status===401,'community requires an authenticated member');
+ response=await community(a,{type:'requestFriend',target:String(ga.accountNumber)});check(response.status===400,'members cannot friend themselves');
+ response=await community(a,{type:'inviteGame',friend:'user-b',key:'no-consent'});check(response.status===403,'unaccepted connections cannot play');
+ response=await community(a,{type:'requestFriend',target:String(gb.accountNumber)});check(response.status===200,'friend request resolves G4 account');let social=await response.json();check(social.friends[0].status==='pending'&&!social.friends[0].incoming,'requester sees outgoing pending connection');check(!JSON.stringify(social).includes('balance')&&!JSON.stringify(social).includes('@example.test'),'community omits balances and email addresses');
+ response=await community(a,{type:'requestFriend',target:String(gb.accountNumber)});check(response.status===200&&(await response.json()).friends.length===1,'duplicate friend request does not duplicate connections');
+ response=await community(b,{type:'requestFriend',target:users.a.email});check(response.status===200&&(await response.json()).friends[0].status==='pending','reverse request does not silently accept friendship');
+ response=await community(a,{type:'acceptFriend',friend:'user-b'});check(response.status===409,'requester cannot accept own request');
+ response=await community(b,{type:'acceptFriend',friend:'user-a'});check(response.status===200&&(await response.json()).friends[0].status==='accepted','recipient accepts friendship');
+ response=await community(a,{type:'inviteGame',friend:'user-b',key:'first-social-game'});check(response.status===200,'accepted friend can be invited');let match=(await response.json()).games[0];
+ response=await community(a,{type:'inviteGame',friend:'user-b',key:'first-social-game'});check(response.status===200&&(await response.json()).games.length===1,'game creation key replays safely');
+ response=await community(a,{type:'inviteGame',friend:'user-b',key:'second-open-game'});check(response.status===409,'only one open match per friend pair');
+ response=await request('/api/community',{cookie:c});let privateSocial=await response.json();check(privateSocial.games.length===0&&privateSocial.friends.length===0,'unrelated member cannot list private friendships or games');
+ response=await community(c,{type:'acceptGame',game:match.id,version:match.version});check(response.status===404,'third party cannot accept game');
+ response=await community(a,{type:'acceptGame',game:match.id,version:match.version});check(response.status===403,'challenger cannot accept own invitation');
+ response=await community(a,{type:'move',game:match.id,version:match.version,column:0});check(response.status===409,'invited game cannot receive moves');
+ response=await community(b,{type:'acceptGame',game:match.id,version:match.version});check(response.status===200,'invited friend starts game');match=(await response.json()).games[0];
+ response=await community(b,{type:'move',game:match.id,version:match.version,column:0});check(response.status===409,'wrong player cannot move');
+ response=await community(c,{type:'move',game:match.id,version:match.version,column:0});check(response.status===404,'third party cannot move');
+ const moveBody={type:'move',game:match.id,version:match.version,column:0};const simultaneous=await Promise.all([community(a,moveBody),community(a,moveBody)]);check(simultaneous.map(r=>r.status).sort().join(',')==='200,409','concurrent duplicate moves commit exactly once');
+ social=await (await request('/api/community',{cookie:a})).json();match=social.games[0];check(match.board.filter(v=>v!==0).length===1&&match.board[35]===1,'server persists one gravity-correct move');
+ for(let n=0;n<3;n++){response=await community(b,{type:'move',game:match.id,version:match.version,column:1});check(response.status===200,'pearl turn '+n);match=(await response.json()).games[0];response=await community(a,{type:'move',game:match.id,version:match.version,column:0});check(response.status===200,'gold turn '+n);match=(await response.json()).games[0];}
+ check(match.status==='finished'&&match.winner==='user-a','winning match ends with server-determined winner');
+ response=await community(b,{type:'move',game:match.id,version:match.version,column:2});check(response.status===409,'finished games reject moves');
+ response=await community(a,{type:'inviteGame',friend:'user-b',key:'rematch'});check(response.status===200,'finished match allows a rematch invitation');
+ response=await community(b,{type:'blockFriend',friend:'user-a'});check(response.status===200,'friend may block connection');
+ response=await request('/api/community',{cookie:a});social=await response.json();check(social.friends.length===0&&social.games.every(g=>g.status!=='active'&&g.status!=='invited'),'blocking removes connection and cancels open games');
+ response=await community(a,{type:'requestFriend',target:String(gb.accountNumber)});check(response.status===403,'blocked connections cannot be re-requested');
+ response=await community(a,{type:'inviteGame',friend:'user-b',key:'blocked-rematch'});check(response.status===403,'blocked friends cannot create a game');
+ response=await request('/api/community',{cookie:a,method:'POST',headers:{Origin:'https://evil.test'},body:{type:'requestFriend',target:users.c.email}});check(response.status===403,'community writes enforce same-origin');
+ check(JSON.stringify((await db.prepare('SELECT account_number,balance_cents,version FROM g4_accounts ORDER BY account_number').all()).results)===moneyBefore,'games and friendship never alter financial balances');
+ check((await db.prepare('SELECT COUNT(*) AS n FROM g4_entries').first()).n===entriesBefore,'community never creates money or trading entries');
+ // Private recipient plans cannot move money or expose another member's goal.
+ response=await request('/api/recipient-plan');check(response.status===401,'plan requires login');
+ response=await request('/api/recipient-plan',{cookie:a});check((await response.json()).plan===null,'new plan starts empty');
+ const savePlan=(cookie,body)=>request('/api/recipient-plan',{cookie,method:'POST',body});
+ const planBody={name:'Education',target:'1000.01',reserve:'12.67',version:0,profile_id:'user-b'};
+ response=await savePlan(a,{...planBody,target:'1.001'});check(response.status===400,'plan rejects subcent target');
+ response=await savePlan(a,planBody);let privatePlan=await response.json();check(response.status===200&&privatePlan.plan.version===1&&privatePlan.plan.targetCents===100001&&privatePlan.plan.reserveCents===1267,'plan persists exact cents for authenticated owner');
+ response=await request('/api/recipient-plan',{cookie:b});check((await response.json()).plan===null,'profile injection cannot edit another member plan');
+ response=await savePlan(a,{...planBody,name:'Stale edit'});check(response.status===409,'stale plan cannot overwrite saved preference');
+ const edits=await Promise.all([savePlan(a,{...planBody,name:'Goal one',version:1}),savePlan(a,{...planBody,name:'Goal two',version:1})]);check(edits.map(r=>r.status).sort().join(',')==='200,409','concurrent plan edits commit one version');
+ response=await savePlan(b,{...planBody,name:'Private B goal'});check(response.status===200,'second member saves independent private plan');
+ response=await request('/api/recipient-plan',{cookie:a});privatePlan=await response.json();check(privatePlan.plan.version===2&&privatePlan.plan.name!=='Private B goal','private goal cannot leak between members');
+ response=await savePlan(c,{...planBody,version:4});check(response.status===409,'missing plan cannot start with stale nonzero version');
+ response=await request('/api/recipient-plan',{cookie:a,method:'POST',headers:{Origin:'https://evil.test'},body:planBody});check(response.status===403,'plan writes enforce same origin');
+ check(JSON.stringify((await db.prepare('SELECT account_number,balance_cents,version FROM g4_accounts ORDER BY account_number').all()).results)===moneyBefore,'private planning never moves cash');
+ check((await db.prepare('SELECT COUNT(*) AS n FROM g4_entries').first()).n===entriesBefore,'private planning never creates trades');
+ response=await request('/api/auth/logout',{cookie:a,method:'POST'});check(response.status===200&&response.headers.get('Set-Cookie').includes('Max-Age=0'),'switch signs out and clears cookie');
+ response=await request('/api/workspace',{cookie:a});check(response.status===401,'revoked cookie cannot access ledger');
+ response=await request('/api/auth/session',{cookie:a});check((await response.json()).user===null,'signed-out browser has no user');
+ response=await request('/api/workspace',{cookie:b});check(response.status===200,'B remains signed in after A signs out');
+ response=await request('/api/auth/verify',{method:'POST',body:{email:users.a.email,code:'999999',mode:'login'}});check(response.status===400&&!response.headers.has('Set-Cookie'),'invalid code cannot create a session');
+ await request('/api/auth/request',{method:'POST',body:{email:users.b.email,mode:'login'}});response=await request('/api/auth/request',{method:'POST',body:{email:users.b.email,mode:'login'}});check(response.status===400,'immediate repeat send rate limited');
+ console.log(`${checks} independent authentication/API checks passed (mock Supabase, isolated local D1).`);
+}finally{await mf.dispose();await fetchMock.close();}

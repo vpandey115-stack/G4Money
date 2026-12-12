@@ -1,0 +1,1 @@
+declare namespace Cloudflare {interface Env {DB?:D1Database;SUPABASE_URL?:string;SUPABASE_PUBLISHABLE_KEY?:string;SESSION_ENCRYPTION_KEY?:string;G4_OWNER_ACCOUNT_ID?:string;G4_OWNER_EMAIL?:string;BUCKET?:R2Bucket;}}
